@@ -21,6 +21,7 @@ import android.view.*
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.media3.common.*
+import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -30,6 +31,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import kotlin.math.roundToInt
+
+private const val PLAYBACK_PREPARATION_MILLIS = 20_000L
+private const val FIRST_FRAME_STALL_MILLIS = 20_000L
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity : Activity() {
@@ -348,6 +352,11 @@ class MainActivity : Activity() {
     private var retryPosition = 0L
     private var requestedAutoplay = true
     private var waitingForFirstFrame = false
+    private var firstFrameWaitSince: Long? = null
+    private var firstFrameBufferedPosition = 0L
+    private var firstFrameRetried = false
+    private data class FirstFrameProgress(val counters: DecoderCounters, val frames: Int, val positionMs: Long)
+    private var firstFrameProgress: FirstFrameProgress? = null
     private var hideAutoplayOverlay = false
     private var recoveryDisplayActive = false
     private var allowSlowRecovery = false
@@ -526,11 +535,12 @@ class MainActivity : Activity() {
                         lastPlaybackDiagnosticAt = now
                     }
                     player?.let { p ->
-                        val frames = p.videoDecoderCounters?.renderedOutputBufferCount
+                        val counters = p.videoDecoderCounters?.also { it.ensureUpdated() }
+                        if (recoverStalledFirstFrame(p, now, counters)) return@let
                         if (stallGuard.offer(
                             episodeId = detail?.episodes?.getOrNull(episodeIndex).orEmpty(),
                             now = now,
-                            frames = frames,
+                            frames = counters?.renderedOutputBufferCount,
                             eligible = playbackReady && !waitingForFirstFrame && !playError &&
                                 pendingSeek == null && p.isPlaying && root.hasWindowFocus() &&
                                 p.playbackState == Player.STATE_READY && p.totalBufferedDuration >= 5000,
@@ -541,7 +551,7 @@ class MainActivity : Activity() {
                             ))
                         }
                     }
-                    if (player?.isPlaying == true && now - lastSaved > 5000) {
+                    if (!waitingForFirstFrame && player?.isPlaying == true && now - lastSaved > 5000) {
                         saveProgress()
                         lastSaved = now
                     }
@@ -1910,7 +1920,7 @@ class MainActivity : Activity() {
                                     page = nextPage
                                     hasMore = result.hasMore && page < 100
                                     browser.append(result.items, hasMore)
-                                    if (tvSearchPanel?.showingResults == true && catalog.size < 12 && hasMore && page < 5)
+                                    if (tvSearchPanel?.showingResults == true && catalog.isEmpty() && hasMore && page < 5)
                                         browser.post { if (continuousCatalog === browser) browser.requestMore(false) }
                                 }
                             },
@@ -1941,7 +1951,7 @@ class MainActivity : Activity() {
                         ?: ContinuousCatalogView.Position(id, 0)
                 }
         browser.show(catalog, hasMore && page < 100, position)
-        if (tvSearchPanel?.showingResults == true && catalog.size < 12 && hasMore && page < 5)
+        if (tvSearchPanel?.showingResults == true && catalog.isEmpty() && hasMore && page < 5)
             browser.post { if (continuousCatalog === browser) browser.requestMore(false) }
         nav.forEach { it.nextFocusDownId = searchInput?.id ?: upper.id }
         searchInput?.nextFocusDownId = browser.grid.id
@@ -3043,12 +3053,11 @@ class MainActivity : Activity() {
         playbackHttp = claimedHttp
         video = prefetched?.video
         var firstReady = true
-        var firstFrame = true
         if (!recovering) {
             recovery.reset()
             allowSlowRecovery = false
             waitForEmptyPlaybackModels = false
-            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + 20_000
+            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + PLAYBACK_PREPARATION_MILLIS
             autoRecoveredPlay = false
         }
         autoRecovery = false
@@ -3061,7 +3070,7 @@ class MainActivity : Activity() {
         group = episodeIndex / 20
         panel = false
         playError = false
-        waitingForFirstFrame = true
+        waitForEpisodeFrame(resetRetry = !recovering)
         hideAutoplayOverlay = (automaticNext || keepOverlayHidden) && !keepRecoveryStatus
         recoveryDisplayActive = keepRecoveryStatus
         relayAttempted = false
@@ -3199,7 +3208,7 @@ class MainActivity : Activity() {
         var usedPending = false
         work(
             {
-                val remaining = if (slowRecoveryAllowed) 20_000L else
+                val remaining = if (slowRecoveryAllowed) PLAYBACK_PREPARATION_MILLIS else
                     playbackPreparationUntil - android.os.SystemClock.elapsedRealtime()
                 if (remaining <= 0) throw java.net.SocketTimeoutException("播放准备超时")
                 RequestScope.withDeadline(System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(remaining)) {
@@ -3294,8 +3303,7 @@ class MainActivity : Activity() {
                         }
 
                         override fun onRenderedFirstFrame() {
-                            if (active() && firstFrame) {
-                                firstFrame = false
+                            if (active() && waitingForFirstFrame) {
                                 playbackFirstFrame()
                                 android.util.Log.i(
                                     "HongguoTV",
@@ -3341,7 +3349,6 @@ class MainActivity : Activity() {
                                 ) {
                                     playbackStarted = android.os.SystemClock.elapsedRealtime()
                                     firstReady = true
-                                    firstFrame = true
                                 }
                             }
                             if (active()) syncMediaSession()
@@ -3445,6 +3452,7 @@ class MainActivity : Activity() {
         if (
             !foreground ||
                 !p.isPlaying ||
+                waitingForFirstFrame ||
                 !library.autoNext ||
                 playError ||
                 sleepStopped ||
@@ -3639,9 +3647,11 @@ class MainActivity : Activity() {
         autoDowngrades = 0
         pendingSeek = null
         startPosition = 0
+        waitForEpisodeFrame(resetRetry = true)
         playbackReady = p.playbackState == Player.STATE_READY
         episodeDuration = p.duration.coerceAtLeast(0)
         readySince = android.os.SystemClock.elapsedRealtime()
+        playbackPreparationUntil = readySince + PLAYBACK_PREPARATION_MILLIS
         prefetchAttempts = 0
         prefetchAttemptAt = 0
         cancelRecovery()
@@ -4232,7 +4242,7 @@ class MainActivity : Activity() {
     private fun playerFailure(problem: Throwable) {
         // 已稳定出画面后的新故障开启新的快速恢复窗口，不能沿用几分钟前的启动截止时间。
         if (!waitingForFirstFrame && !playError) {
-            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + 20_000
+            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + PLAYBACK_PREPARATION_MILLIS
             allowSlowRecovery = false
             recovery.reset()
         }
@@ -4376,9 +4386,69 @@ class MainActivity : Activity() {
         updateClock()
     }
 
-    // 只有真正输出首帧才清除恢复原因，READY 不代表屏幕已经出画面。
+    private fun waitForEpisodeFrame(resetRetry: Boolean) {
+        waitingForFirstFrame = true
+        resetFirstFrameObservation()
+        if (resetRetry) firstFrameRetried = false
+    }
+
+    private fun resetFirstFrameObservation() {
+        firstFrameWaitSince = null
+        firstFrameProgress = null
+    }
+
+    private fun recoverStalledFirstFrame(p: ExoPlayer, now: Long, counters: DecoderCounters?): Boolean {
+        val state = p.playbackState
+        if (!waitingForFirstFrame || playError || video == null || relaySessionId != null ||
+            !p.playWhenReady || p.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+            episodePanel != null || playerModalOpen() || pendingSeek != null || pendingEpisodeTarget != null ||
+            p.currentMediaItem?.mediaId != detail?.episodes?.getOrNull(episodeIndex) ||
+            (state != Player.STATE_BUFFERING && state != Player.STATE_READY)
+        ) {
+            resetFirstFrameObservation()
+            return false
+        }
+        // A renderer can keep delivering video when its first-frame callback is missed.
+        // Compare samples from the same counters object to ignore a replacement decoder's reset.
+        val previous = firstFrameProgress
+        val current = counters?.let { FirstFrameProgress(it, it.renderedOutputBufferCount, p.currentPosition) }
+        firstFrameProgress = current
+        if (current != null && previous != null && current.counters === previous.counters &&
+            current.frames > previous.frames && current.positionMs > previous.positionMs
+        ) {
+            android.util.Log.i("HGPlayback", "Video progress confirmed without first-frame callback episode=${episodeIndex + 1}")
+            playbackFirstFrame()
+            return false
+        }
+        val buffered = p.bufferedPosition
+        val since = firstFrameWaitSince
+        if (since == null || (state == Player.STATE_BUFFERING && buffered > firstFrameBufferedPosition)) {
+            firstFrameWaitSince = now
+            firstFrameBufferedPosition = buffered
+            return false
+        }
+        if (now - since < FIRST_FRAME_STALL_MILLIS) return false
+
+        // A reused renderer can retain the previous frame even when Media3 reports READY.
+        // Retry the same episode once with a fresh decoder and the original start position.
+        val failure = "视频首帧超时"
+        playbackReady = false
+        if (firstFrameRetried) {
+            playerFailure(PlaybackException(failure, null, PlaybackException.ERROR_CODE_TIMEOUT))
+        } else {
+            firstFrameRetried = true
+            lastPlaybackFailure = failure
+            playbackPreparationUntil = now + PLAYBACK_PREPARATION_MILLIS
+            android.util.Log.w("HGPlayback", "Restarting episode=${episodeIndex + 1} after first-frame stall state=$state")
+            playEpisode(episodeIndex, startPosition, recovering = true, recreateView = true)
+        }
+        return true
+    }
+
+    // 收到首帧回调或观测到视频实际出帧后，结束起播等待。
     private fun playbackFirstFrame() {
         waitingForFirstFrame = false
+        resetFirstFrameObservation()
         recoveryDisplayActive = false
         allowSlowRecovery = false
         waitForEmptyPlaybackModels = false
@@ -5346,6 +5416,7 @@ class MainActivity : Activity() {
         playerBackDownTime = null
         gradualPreloader?.pause()
         stallGuard.suspendObservation()
+        resetFirstFrameObservation()
         cancelNextSeason()
         searchSuggestions?.cancel()
         social.foreground(false)
