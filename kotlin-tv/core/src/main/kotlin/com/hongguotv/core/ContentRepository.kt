@@ -1042,9 +1042,28 @@ constructor(
             val (entry, tabHost) = try {
                 mobileVideoTabModel(id, profile, trace, transport, pinnedHost)
             } catch (_: EmptyPlaybackResponseException) {
+                var finalEmpty: EmptyPlaybackResponseException? = null
+                if (pinnedHost == null) {
+                    // GET and current POST can differ on the same host. Manual LF already uses
+                    // this model, so try it before declaring every automatic route empty.
+                    try {
+                        return MobilePlayback.ladder(id, profile.values, http, MobilePlayback.signer, clock(),
+                            host = PlayRetryPlan.host(2), acceptable = acceptable)
+                    } catch (fallback: IOException) {
+                        RequestScope.ensureActive()
+                        if (fallback !is EmptyPlaybackResponseException) {
+                            fallback.addSuppressed(empty)
+                            fallback.addSuppressed(PlaybackDiagnosticException("video-tab ${trace.summary()} alternate-model=lf"))
+                            throw fallback
+                        }
+                        finalEmpty = fallback
+                    }
+                }
                 throw EmptyPlaybackResponseException(empty.detail, allPlaybackModelsEmpty = true).apply {
                     addSuppressed(empty)
-                    addSuppressed(PlaybackDiagnosticException("video-tab-empty ${trace.summary()}"))
+                    finalEmpty?.let(::addSuppressed)
+                    val finalModel = if (finalEmpty == null) "" else " alternate-model=lf/empty"
+                    addSuppressed(PlaybackDiagnosticException("video-tab-empty ${trace.summary()}$finalModel"))
                 }
             } catch (fallback: IOException) {
                 val failure = if (fallback is ContentHttpException)
@@ -1105,15 +1124,28 @@ constructor(
             return tabVideoModel(id, profile, trace, firstTransport, strict = true, mobileV5 = true, host = firstHost) to firstHost
         } catch (first: IOException) {
             RequestScope.ensureActive()
-            if (!modelTimedOut(first) || System.nanoTime() >= deadline) throw first
+            val firstTimedOut = modelTimedOut(first)
+            if (!firstTimedOut && first !is EmptyPlaybackResponseException) throw first
+            if (System.nanoTime() >= deadline) {
+                if (firstTimedOut) throw first
+                throw InterruptedIOException("deadline reached").apply { addSuppressed(first) }
+            }
             val alternateHost = PlayRetryPlan.host(1)
             val model = try {
                 tabVideoModel(id, profile, trace, transport, strict = true, mobileV5 = true, host = alternateHost)
             } catch (alternate: IOException) {
                 RequestScope.ensureActive()
-                if (alternate is ContentHttpException || alternate is PlaybackSourceException ||
+                if (first is EmptyPlaybackResponseException && alternate is EmptyPlaybackResponseException) {
+                    // Confirm the final configured route before treating the round as all empty.
+                    if (System.nanoTime() >= deadline) {
+                        throw InterruptedIOException("deadline reached").apply { addSuppressed(alternate) }
+                    }
+                    val finalHost = PlayRetryPlan.host(2)
+                    return tabVideoModel(id, profile, trace, transport, strict = true, mobileV5 = true, host = finalHost) to finalHost
+                }
+                if (!firstTimedOut || alternate is ContentHttpException || alternate is PlaybackSourceException ||
                     alternate is PlaybackServiceBackoffException) {
-                    alternate.addSuppressed(first)
+                    if (first !== alternate) alternate.addSuppressed(first)
                     throw alternate
                 }
                 // The first host timed out, so another transport error or an empty reply cannot
@@ -1121,7 +1153,8 @@ constructor(
                 if (alternate !== first) first.addSuppressed(alternate)
                 throw first
             }
-            return (model ?: throw first) to alternateHost
+            if (model == null && firstTimedOut) throw first
+            return model to alternateHost
         }
     }
 
